@@ -3,6 +3,7 @@
 
 Usage:
     python3 extract_webpage_to_prompt.py <url> [-o output.txt] [--max-chars N] [--prompt-file template.txt]
+                                         [--selector CSS] [--titles-file titles.txt] [--cache-ttl SECONDS]
 """
 
 from __future__ import annotations
