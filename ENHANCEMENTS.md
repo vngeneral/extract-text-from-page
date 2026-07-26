@@ -2,44 +2,47 @@
 
 ## What this feature does today
 
-`extract_webpage_to_prompt.py` fetches a URL (with a local HTML cache),
-extracts the main content with a readability pass (`trafilatura`, falling
-back to stripping boilerplate tags and walking the rest with
-BeautifulSoup, or scoped via `--selector`), and drops it into a prompt
-template written to a `.txt` file. Four templates exist; the bundled ones
-form a **three-phase clarification workflow**:
+The codebase is three small, self-contained scripts with fixed outputs
+(one page/spec at a time; each run overwrites its output):
 
-- **Phase 1 — Questions**
-  (`prompts/test_scenario_questions_prompt.txt` → `outputs/questions_answers.txt`):
-  a Senior-QA-persona prompt that generates 5–15 clarifying questions
-  about what can't be inferred from the page surface (APIs, database,
-  migrations, user roles, platforms, defect history). The questions go
-  to stakeholders/the dev team for answers.
-- **Phase 2 — Scenario titles**
-  (`prompts/test_scenario_titles_prompt.txt` → `outputs/test_scenarios.txt`):
-  takes the page content plus the answered Phase-1 questions (pasted
-  into its `QUESTIONS AND ANSWERS` section) and generates test scenario
-  titles grouped under POSITIVE / NEGATIVE / EDGE CASES. Answers are
-  treated as authoritative — they force coverage of revealed layers and
-  cut ruled-out ones; with no answers pasted, it falls back to
-  inference from content alone.
-- **Phase 3 — Title → detail expansion**
-  (`--titles-file` + `prompts/test_scenario_details_prompt.txt` →
-  `outputs/full_test_cases.txt`): takes the hand-picked titles from
-  phase 2 and expands only those into full test cases, slicing the
-  extracted content down to lines relevant to the titles.
-- **Full scenarios** (built into the script → `outputs/<domain>_<timestamp>.txt`):
-  one-shot template asking for scenario ID, preconditions, steps,
-  expected result, and priority per test case.
+- **`fetch_webpage.py <url>` → `outputs/specification.txt`**
+  Fetches the URL and extracts the main content with a readability pass
+  (`trafilatura`, falling back to stripping boilerplate tags and walking
+  the rest with BeautifulSoup, or scoped via `--selector`). The result
+  is saved with a 3-line `URL:` / `Title:` / `---` header so later steps
+  know the source without re-fetching. HTTPS trusts the OS certificate
+  store via `truststore` when installed; `--insecure` skips verification
+  as a last resort. The specification file doubles as the cache — every
+  later step reads it instead of re-downloading the page.
+- **`generate_questions.py [txt-file]` → `outputs/questions_answers.txt`**
+  Wraps the specification (or any plain `.txt` file passed as argument —
+  files without the header are used whole) in
+  `prompts/test_scenario_questions_prompt.txt`: a Senior-QA-persona
+  prompt that generates 5–15 clarifying questions about what can't be
+  inferred from the page surface (APIs, database, migrations, user
+  roles, platforms, defect history). The questions go to
+  stakeholders/the dev team, and the answered questions are saved back
+  over `outputs/questions_answers.txt`.
+- **`generate_titles.py [txt-file]` → `outputs/full_test_cases.txt`**
+  Wraps the specification plus the answered questions in
+  `prompts/test_scenario_titles_prompt.txt`, which generates test
+  scenario titles grouped under POSITIVE / NEGATIVE / EDGE CASES.
+  Answers are treated as authoritative — they force coverage of revealed
+  layers and cut ruled-out ones. The answered questions are embedded
+  automatically from `outputs/questions_answers.txt`; if that file is
+  missing or still contains the un-run questions prompt (detected via a
+  marker only the generated prompts contain), a paste-here placeholder
+  is used instead and the prompt falls back to inference from content
+  alone.
 
-`upload_to_testrail.py` uploads the phase-2 titles (the LLM output saved
-under `outputs/`) into TestRail as test cases, grouped into sections per
-file and category.
+The generated files are *prompts for an LLM*, not LLM output. Content
+longer than `MAX_CHARS` (15000, a constant in each generator) is
+hard-truncated in the prompt; the specification itself keeps the full
+text.
 
-Each bundled template maps to a fixed output filename (keyed by template
-file stem in `PROMPT_OUTPUT_NAMES`), so each phase always lands in the
-same place under `outputs/`; `-o` overrides. Content is hard-truncated
-to `--max-chars` (default 15000) if it exceeds that length.
+`upload_to_testrail.py` uploads the titles the LLM returns (saved as a
+`.txt` under `outputs/`) into TestRail as test cases, grouped into
+sections per file and category. Prompt files are detected and skipped.
 
 ## Observations from testing
 
@@ -49,76 +52,60 @@ to `--max-chars` (default 15000) if it exceeds that length.
   that survived tag-stripping, because Wikipedia doesn't put its sidebar
   in a `<nav>` tag. On content-heavy pages, a meaningful fraction of the
   extracted (and therefore billed) tokens is navigation/boilerplate, not
-  page content.
-- The full-scenario template asks the model to produce five fields per
-  scenario. If you only need to know *what* to test before deciding
-  *which* scenarios to actually write up, you pay for output you discard.
+  page content. The readability pass (`trafilatura`) removes most of it;
+  `--selector` handles the rest when the main container is known.
 
-## Prioritized ideas for the next round (token cost first)
+## Idea log (token cost first)
 
-Status as of 2026-07-26: items 1, 2, 3, 5 and 6 are implemented; item 4
-is implemented for the built-in and phase-3 templates only (the two
-bundled phase-1/2 templates still interleave static and variable
-content); item 7 is an accidental duplicate of item 6.
+Status as of 2026-07-26. The codebase was deliberately simplified to the
+three scripts above; two previously implemented ideas were removed in
+that pass and can be revived from git history if needed.
 
-1. **✅ Third phase: title → detail expansion.**
-   The biggest lever isn't the extraction step, it's the generation step:
-   asking an LLM for full scenario detail on every possible test case is
-   the most expensive way to use it. The questions → titles two-phase
-   flow above already defers detail; the missing third phase is
-   expanding only the hand-picked titles into full test cases. Next
-   step: add a small script/flag that takes a list of chosen titles and
-   re-slices the original extracted content down to just what's relevant
-   to them, instead of resending the whole page through the built-in
-   full-scenario template.
+1. **✅→removed: Title → detail expansion (phase 3).**
+   Expanding only hand-picked titles into full test cases (with the
+   content sliced down to lines relevant to those titles) was
+   implemented as `generate_details.py` +
+   `prompts/test_scenario_details_prompt.txt`, then dropped when the
+   pipeline was trimmed to fetch → questions → titles. The token-cost
+   argument still holds — generating full detail for every scenario is
+   the most expensive way to use an LLM — so this is the first candidate
+   to bring back if full test-case generation is needed again.
 
 2. **✅ Smarter content extraction instead of blind char truncation.**
-   `--max-chars` cuts at a fixed character offset, which can chop mid
-   sentence and doesn't distinguish content from noise. Swapping the
-   naive `soup.get_text()` walk for a readability-style extractor (e.g.
-   `readability-lxml` or `trafilatura`) would isolate the main content
-   block on complex pages (news sites, Wikipedia, docs) and likely cut
-   token count substantially before truncation even matters.
+   Implemented: `trafilatura` isolates the main content block on complex
+   pages (news sites, Wikipedia, docs) before truncation matters, with
+   the tag-stripping walk as fallback.
 
-3. **✅ Optional CSS-selector scoping (`--selector "article"` or similar).**
-   For sites with a known main-content container, letting the caller
-   target it directly avoids paying to extract (and then discard) sidebar
-   and related-links sections at all. Cheaper than post-hoc truncation
-   because the unwanted text is never pulled into the prompt in the first
-   place.
+3. **✅ Optional CSS-selector scoping (`--selector "article"`).**
+   Implemented in `fetch_webpage.py`: the unwanted text is never pulled
+   into the specification in the first place — cheaper than post-hoc
+   truncation.
 
-4. **🔶 Restructure templates for prompt caching (built-in and phase-3 templates done).**
-   The current full-scenario template interleaves static instructions and
-   variable content (instructions → variable block → more instructions).
-   Providers that support prefix-based prompt caching (e.g. Claude's
-   prompt caching) only get a cache hit on the *unchanged leading prefix*
-   of a request. Moving all static instructions to the very top and the
-   variable `{url}/{title}/{content}` block to the very end would make the
-   instruction block byte-identical across every run of this tool,
-   enabling cache hits on repeated invocations (e.g. batch-processing many
-   URLs with the same template) instead of paying full price on the
-   instruction tokens every time.
+4. **🔶 Restructure templates for prompt caching.**
+   Providers with prefix-based prompt caching (e.g. Claude's prompt
+   caching) only get a cache hit on the *unchanged leading prefix* of a
+   request. Both bundled templates still interleave static instructions
+   and variable content (persona → variable block → task instructions).
+   Moving all static instructions to the top and the variable
+   `{content}` / `{qa}` block to the very end would make the instruction
+   prefix byte-identical across runs, enabling cache hits when
+   batch-processing many pages with the same template. Trade-off: the
+   current order (content before task) is a common prompt-quality
+   pattern, so measure before and after.
 
 5. **✅ Token-count preview before saving.**
-   Print an estimated token count (e.g. `len(text) / 4` heuristic, or use
-   `tiktoken` if available) alongside the existing character count in the
-   script's output message, so it's obvious before pasting into an LLM
-   whether a run is going to be expensive.
+   Implemented as a `chars/4` heuristic printed alongside the character
+   count. (An optional `tiktoken`-based exact count existed briefly and
+   was dropped with the shared-helpers module — the heuristic is close
+   enough to judge cost.)
 
-6. **✅ Local HTML cache.**
-   Re-running the script against the same URL while iterating on prompt
-   wording currently re-fetches the page every time. Caching the raw HTML
-   keyed by URL (with a short TTL) would make template iteration faster
-   and avoid redundant network calls — not a token savings directly, but
-   removes friction that encourages wasteful re-runs.
+6. **✅→removed: Local HTML cache.**
+   A TTL-based `.cache/` for raw HTML was implemented, then removed as
+   redundant: in the staged design the page is fetched once into
+   `outputs/specification.txt` and every later step (including template
+   iteration) reads that file, so re-fetches only happen when you
+   explicitly re-run `fetch_webpage.py`.
 
-7. **Review a prompting.**
-   Re-running the script against the same URL while iterating on prompt
-   wording currently re-fetches the page every time. Caching the raw HTML
-   keyed by URL (with a short TTL) would make template iteration faster
-   and avoid redundant network calls — not a token savings directly, but
-   removes friction that encourages wasteful re-runs.
-
-Remaining before the next enhancement pass: reorder the two bundled
-phase-1/2 templates for prompt caching (item 4) and decide what item 7
-was meant to be.
+Remaining before the next enhancement pass: reorder the two templates
+for prompt caching (item 4) and decide whether phase-3 expansion
+(item 1) is worth reviving.

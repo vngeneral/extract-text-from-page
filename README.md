@@ -1,115 +1,92 @@
 # extract-text-webpage
 
-Fetches a webpage, extracts its visible text, and saves it wrapped in an
-LLM prompt for generating manual QA test scenarios. A companion script
+Three small scripts that turn a webpage (or any plain `.txt` spec) into
+LLM prompts for generating manual QA test scenarios. A companion script
 uploads the resulting scenario titles to TestRail as test cases.
+
+| Script | Reads | Writes |
+|---|---|---|
+| `fetch_webpage.py <url>` | webpage | `outputs/specification.txt` |
+| `generate_questions.py [txt-file]` | `outputs/specification.txt` (or any `.txt`) | `outputs/questions_answers.txt` (prompt) |
+| `generate_titles.py [txt-file]` | `outputs/specification.txt` + answered questions | `outputs/full_test_cases.txt` (prompt) |
+
+The generated files are *prompts for your LLM* — paste them into your
+LLM of choice (or pipe them into an API call) and use its responses in
+the next step.
 
 ## Requirements
 
 - Python 3.9+
-- `pip install -r requirements.txt` (installs `requests`, `beautifulsoup4`
-  and `trafilatura`)
+- `pip install -r requirements.txt` (installs `requests`, `beautifulsoup4`,
+  `trafilatura`, and — on Python 3.10+ — `truststore`, which makes HTTPS
+  fetches trust certificates from your OS trust store, e.g. corporate CAs
+  in the macOS Keychain)
 
-## Quick start
+## Workflow
 
+**1. Fetch the page once:**
 ```bash
-python3 extract_webpage_to_prompt.py https://example.com
+python3 fetch_webpage.py https://example.com
+```
+Extracts the visible text (a readability-style pass via `trafilatura`
+that isolates the main content and drops navigation/boilerplate, falling
+back to stripping known boilerplate tags) and saves it to
+`outputs/specification.txt` with a small header recording the source:
+
+```
+URL: https://example.com
+Title: Example Domain
+---
+<extracted text>
 ```
 
-This fetches the page, extracts the visible text, wraps it in the
-built-in full-scenario prompt template, and saves it to
-`outputs/<domain>_<timestamp>.txt`. The bundled templates map to
-fixed output files instead (see the workflow below), so each stage of
-the process always lands in the same place:
+Every later step reads this file instead of re-downloading the page.
+You can also skip this step entirely and hand the next scripts any plain
+`.txt` file (feature spec, requirements doc) — a file without the header
+is used whole.
 
-| Prompt template | Default output file |
-|---|---|
-| `prompts/test_scenario_questions_prompt.txt` | `outputs/questions_answers.txt` |
-| `prompts/test_scenario_titles_prompt.txt` | `outputs/test_scenarios.txt` |
-| `prompts/test_scenario_details_prompt.txt` | `outputs/full_test_cases.txt` |
-| built-in / any other template | `outputs/<domain>_<timestamp>.txt` |
+**2. Generate the clarifying-questions prompt:**
+```bash
+python3 generate_questions.py                 # uses outputs/specification.txt
+python3 generate_questions.py my_spec.txt     # ...or any .txt file
+```
+Writes the prompt `outputs/questions_answers.txt`. Run it through your
+LLM; it returns 5–15 clarifying questions about the system behind the
+page (APIs, database, user roles, supported platforms, recent changes).
+Get them answered by the product/dev team, then **save the answered
+questions back over `outputs/questions_answers.txt`**.
 
-Extraction prefers a readability-style pass (`trafilatura`) that isolates
-the main content block and drops navigation/boilerplate; if it finds
-nothing (or `--selector` is given), it falls back to stripping known
-boilerplate tags and taking the remaining text. Fetched HTML is cached
-in `.cache/` for 15 minutes so re-runs while iterating on prompts don't
-re-download the page, and the saved-prompt message includes an estimated
-token count so you can see the cost before pasting into an LLM.
+**3. Generate the test-scenario-titles prompt:**
+```bash
+python3 generate_titles.py
+```
+Writes the prompt `outputs/full_test_cases.txt`, embedding the answered
+questions from `outputs/questions_answers.txt` automatically. If that
+file is missing — or still contains the un-run questions prompt
+(detected and warned about) — a paste-here placeholder is left instead
+and the prompt falls back to inferring from the content alone. Run the
+prompt through your LLM to get POSITIVE / NEGATIVE / EDGE CASE scenario
+titles.
 
-## CLI options
+## Options
 
 | Flag | Description |
 |---|---|
-| `url` (positional) | Webpage to fetch. Must start with `http://` or `https://`. |
-| `-o`, `--output` | Output `.txt` path. Overrides the per-template defaults shown above. |
-| `--max-chars` | Truncate extracted content to this many characters before it goes into the prompt (default `15000`, `0` = no limit). Keeps large pages from blowing past LLM context limits. |
-| `--prompt-file` | Path to a custom prompt template to use instead of the built-in one. Must contain `{url}`, `{title}`, and `{content}` placeholders. |
-| `--selector` | CSS selector for the main content container (e.g. `"article"` or `"#main"`). Only text inside matching elements is extracted — cheaper than extracting everything and truncating. Errors if nothing matches. |
-| `--titles-file` | Stage 3: file with the chosen scenario titles (one per line; list markers and `#` headings are tolerated). Switches the default template to `prompts/test_scenario_details_prompt.txt` and slices the extracted content down to lines relevant to those titles. |
-| `--cache-ttl` | Reuse locally cached page HTML (in `.cache/`) if fetched within this many seconds (default `900`, `0` = always re-fetch). |
+| `fetch_webpage.py --selector` | CSS selector for the main content container (e.g. `"article"` or `"#main"`). Only text inside matching elements is extracted. Errors if nothing matches. |
+| `fetch_webpage.py --insecure` | Skip TLS certificate verification. Last resort for sites whose certificate can't be verified (`CERTIFICATE_VERIFY_FAILED`) — try `pip install truststore` first, which fixes the common case of certificates that your OS trusts but Python's bundled CA list doesn't. |
 
-## Examples
-
-**Generate full test scenarios (default template):**
-```bash
-python3 extract_webpage_to_prompt.py https://example.com -o example_scenarios.txt
-```
-
-**Generate test cases via the three-stage clarification workflow**
-(cheaper and more accurate than one-shot generation — see
-[ENHANCEMENTS.md](ENHANCEMENTS.md)):
-
-*Stage 1 — generate clarifying questions from the page content:*
-```bash
-python3 extract_webpage_to_prompt.py https://example.com \
-    --prompt-file prompts/test_scenario_questions_prompt.txt
-```
-This writes `outputs/questions_answers.txt`. Run it through your LLM; it
-returns 5–15 clarifying questions about the system behind the page
-(APIs, database, user roles, supported platforms, recent changes). Get
-them answered by the product/dev team.
-
-*Stage 2 — generate scenario titles informed by the answers:*
-```bash
-python3 extract_webpage_to_prompt.py https://example.com \
-    --prompt-file prompts/test_scenario_titles_prompt.txt
-```
-This writes `outputs/test_scenarios.txt`. Paste the answered questions
-into its `--- START OF QUESTIONS AND ANSWERS ---` section, then run it
-through your LLM to get POSITIVE / NEGATIVE / EDGE CASE scenario titles.
-(If you skip the paste, the prompt falls back to inferring from content
-alone.)
-
-*Stage 3 — expand only the titles you actually want into full test cases:*
-```bash
-python3 extract_webpage_to_prompt.py https://example.com \
-    --titles-file chosen_titles.txt
-```
-Put the titles you picked from the stage-2 output into
-`chosen_titles.txt` (one per line). This writes
-`outputs/full_test_cases.txt`, a prompt that expands exactly those
-titles into full test cases (ID, preconditions, steps, expected result,
-priority), with the page content sliced down to the lines relevant to
-them so you don't pay to resend the whole page.
-
-**Limit content size for a large page:**
-```bash
-python3 extract_webpage_to_prompt.py https://en.wikipedia.org/wiki/Software_testing \
-    --max-chars 5000
-```
-
-Once you have the `.txt` file, paste its contents into your LLM of choice
-(or pipe it into an API call) to generate the test scenarios.
+Content longer than 15 000 characters is truncated in the generated
+prompts (the specification itself keeps the full text); change
+`MAX_CHARS` in the generator scripts if you need more.
 
 ## Uploading scenario titles to TestRail
 
-`upload_to_testrail.py` takes the LLM's stage-2 output — titles grouped
+`upload_to_testrail.py` takes the LLM's titles output — titles grouped
 under `## POSITIVE` / `## NEGATIVE` / `## EDGE CASES` headings, saved as
 a `.txt` file in `outputs/` (e.g. `outputs/login_page_titles.txt`) — and
 creates them as test cases in TestRail: one section per file, with a
 child section per category. Note it uploads the LLM's *response* that
-you save into `outputs/`, not the prompt files the extractor writes
+you save into `outputs/`, not the prompt files the generators write
 there (those are detected and skipped).
 
 ```bash
@@ -136,36 +113,36 @@ python3 upload_to_testrail.py outputs/login_page_titles.txt --project-id 1
 
 Re-running is safe: existing sections are reused and titles that already
 exist in the target section are skipped. Files with no recognizable
-category headings (including prompt files generated by the extractor)
+category headings (including prompt files generated by these scripts)
 are skipped with a warning.
 
-## Writing your own prompt template
+## Prompt templates
 
-Any file passed to `--prompt-file` just needs three placeholders, which
-get filled in with `str.format()`:
+The prompt text lives in `prompts/` and is filled in with `str.format()`:
 
-- `{url}` — the page URL
-- `{title}` — the page `<title>`
-- `{content}` — the extracted visible text (already truncated per `--max-chars`)
+- `prompts/test_scenario_questions_prompt.txt` — placeholders `{url}`,
+  `{title}`, `{content}`
+- `prompts/test_scenario_titles_prompt.txt` — placeholders `{content}`,
+  `{qa}` (the answered clarifying questions)
 
-A template may also include `{titles}`, which is filled with the chosen
-scenario titles when `--titles-file` is used (see
-`prompts/test_scenario_details_prompt.txt`).
-
-See `prompts/test_scenario_titles_prompt.txt` for a working example.
+Edit them freely; keep the placeholders.
 
 ## Known limitations
 
-- **JavaScript-rendered pages (SPAs):** this does a plain HTTP fetch, not a
-  browser render, so pages that inject their content via JS will extract
-  little or no text. A warning is printed to stderr in that case.
+- **JavaScript-rendered pages (SPAs):** `fetch_webpage.py` does a plain
+  HTTP fetch, not a browser render, so pages that inject their content
+  via JS will extract little or no text. A warning is printed to stderr
+  in that case.
 - **Content extraction is heuristic:** the readability pass usually
   isolates the main content, but on unusual page structures it may drop
   sidebars/forms you care about (use `--selector` to target them
   explicitly) or fall back to the generic tag-stripping walk, where some
   boilerplate can slip through.
+- **One specification at a time:** each fetch overwrites
+  `outputs/specification.txt`, and the generators overwrite their fixed
+  outputs. Work on one page at a time, or move files aside between runs.
 
 ## Further reading
 
-[ENHANCEMENTS.md](ENHANCEMENTS.md) summarizes the current design and lists
-prioritized ideas for making future prompting more token-efficient.
+[ENHANCEMENTS.md](ENHANCEMENTS.md) summarizes the design rationale and
+lists prioritized ideas for making future prompting more token-efficient.

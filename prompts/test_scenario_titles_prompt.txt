@@ -13,12 +13,11 @@ jobs, cloud delivery) - not just what's rendered on screen.
 
 CLARIFIED QUESTIONS AND ANSWERS
 The questions below were generated in an earlier scoping pass and have
-been answered by the product/dev team. Paste them between the markers
-before submitting this prompt.
+been answered by the product/dev team.
 
 --- START OF QUESTIONS AND ANSWERS ---
 
-(paste the numbered questions with their answers here)
+{qa}
 
 --- END OF QUESTIONS AND ANSWERS ---
 
