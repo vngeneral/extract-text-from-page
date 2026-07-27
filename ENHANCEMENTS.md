@@ -17,28 +17,32 @@ The codebase is three small, self-contained scripts with fixed outputs
 - **`generate_questions.py [txt-file]` → `outputs/questions_answers.txt`**
   Wraps the specification (or any plain `.txt` file passed as argument —
   files without the header are used whole) in
-  `prompts/test_scenario_questions_prompt.txt`: a Senior-QA-persona
-  prompt that generates 5–15 clarifying questions about what can't be
-  inferred from the page surface (APIs, database, migrations, user
-  roles, platforms, defect history). The questions go to
-  stakeholders/the dev team, and the answered questions are saved back
-  over `outputs/questions_answers.txt`.
+  `skills/question_gen_skill.md` and sends it to the
+  configured AI provider. The saved file contains only the generated
+  5–15 clarifying questions (never answers — the template forbids
+  guessing them, and the response is sliced to the questions block)
+  about what can't be inferred from the page surface (APIs, database,
+  migrations, user roles, platforms, defect history). The questions go
+  to stakeholders/the dev team, who add their answers into the file.
 - **`generate_titles.py [txt-file]` → `outputs/full_test_cases.txt`**
-  Wraps the specification plus the answered questions in
-  `prompts/test_scenario_titles_prompt.txt`, which generates test
-  scenario titles grouped under POSITIVE / NEGATIVE / EDGE CASES.
-  Answers are treated as authoritative — they force coverage of revealed
-  layers and cut ruled-out ones. The answered questions are embedded
-  automatically from `outputs/questions_answers.txt`; if that file is
-  missing or still contains the un-run questions prompt (detected via a
-  marker only the generated prompts contain), a paste-here placeholder
-  is used instead and the prompt falls back to inference from content
-  alone.
+  Wraps the specification plus the answered questions from
+  `outputs/questions_answers.txt` in
+  `skills/scenario_gen_skill.md`, sends it to the AI, and
+  saves only the generated titles grouped under POSITIVE / NEGATIVE /
+  EDGE CASES (any preamble is stripped) — so the file is safe to upload
+  with `upload_to_testrail.py` as-is. Answers are treated as
+  authoritative — they force coverage of revealed layers and cut
+  ruled-out ones. If the questions file is missing or is a stale prompt
+  file from the pre-API version of the pipeline (detected via a marker),
+  titles are inferred from the content alone.
 
-The generated files are *prompts for an LLM*, not LLM output. Content
-longer than `MAX_CHARS` (15000, a constant in each generator) is
-hard-truncated in the prompt; the specification itself keeps the full
-text.
+AI access goes through `ai_client.py`, a small provider-agnostic client
+configured via `AI_PROVIDER` (anthropic default / openai / gemini),
+`AI_API_KEY`, and `AI_MODEL`. Anthropic uses the official SDK
+(streaming); OpenAI and Gemini use their plain REST APIs via `requests`,
+so no extra SDKs are needed. Content longer than `MAX_CHARS` (15000, a
+constant in each generator) is hard-truncated before being sent; the
+specification itself keeps the full text.
 
 `upload_to_testrail.py` uploads the titles the LLM returns (saved as a
 `.txt` under `outputs/`) into TestRail as test cases, grouped into
@@ -65,7 +69,7 @@ that pass and can be revived from git history if needed.
    Expanding only hand-picked titles into full test cases (with the
    content sliced down to lines relevant to those titles) was
    implemented as `generate_details.py` +
-   `prompts/test_scenario_details_prompt.txt`, then dropped when the
+   its prompt template, then dropped when the
    pipeline was trimmed to fetch → questions → titles. The token-cost
    argument still holds — generating full detail for every scenario is
    the most expensive way to use an LLM — so this is the first candidate
@@ -81,23 +85,20 @@ that pass and can be revived from git history if needed.
    into the specification in the first place — cheaper than post-hoc
    truncation.
 
-4. **🔶 Restructure templates for prompt caching.**
-   Providers with prefix-based prompt caching (e.g. Claude's prompt
-   caching) only get a cache hit on the *unchanged leading prefix* of a
-   request. Both bundled templates still interleave static instructions
-   and variable content (persona → variable block → task instructions).
-   Moving all static instructions to the top and the variable
-   `{content}` / `{qa}` block to the very end would make the instruction
-   prefix byte-identical across runs, enabling cache hits when
-   batch-processing many pages with the same template. Trade-off: the
-   current order (content before task) is a common prompt-quality
-   pattern, so measure before and after.
+4. **✅ Restructure templates for prompt caching.**
+   Done as part of the skill-file redesign: both prompts now follow a
+   fixed section order (ROLE → CONTEXT → TASK → REQUIREMENTS → RULES →
+   OUTPUT FORMAT → INPUT) with the variable `{content}` / `{qa}` data
+   in the final INPUT section. The instruction prefix is byte-identical
+   across runs, so providers with prefix-based prompt caching (e.g.
+   Claude's prompt caching) can cache it when batch-processing many
+   pages with the same skill.
 
-5. **✅ Token-count preview before saving.**
-   Implemented as a `chars/4` heuristic printed alongside the character
-   count. (An optional `tiktoken`-based exact count existed briefly and
-   was dropped with the shared-helpers module — the heuristic is close
-   enough to judge cost.)
+5. **✅→superseded: Token-count preview before saving.**
+   A `chars/4` estimate was printed while the scripts produced prompts
+   for manual pasting. Now that the generators call the API directly,
+   the pre-flight preview lost its purpose; the scripts print the
+   character count of the content actually sent.
 
 6. **✅→removed: Local HTML cache.**
    A TTL-based `.cache/` for raw HTML was implemented, then removed as
@@ -106,6 +107,5 @@ that pass and can be revived from git history if needed.
    iteration) reads that file, so re-fetches only happen when you
    explicitly re-run `fetch_webpage.py`.
 
-Remaining before the next enhancement pass: reorder the two templates
-for prompt caching (item 4) and decide whether phase-3 expansion
-(item 1) is worth reviving.
+Remaining before the next enhancement pass: decide whether phase-3
+expansion (item 1) is worth reviving.
